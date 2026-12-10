@@ -6,6 +6,7 @@
     "moduleResolution": "NodeNext",
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": false,
+    "erasableSyntaxOnly": true,
     "noEmit": true,
     "strict": true,
     "noUnusedLocals": true,

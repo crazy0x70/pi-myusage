@@ -1,185 +1,68 @@
-import { windowsSummary, type QuotaWindowMetric } from "../format.ts";
-import { fetchJson, HttpError, safeError, urlOnDomain } from "../http.ts";
-import { snapshot, type Metric, type UsageAccount, type UsageAdapter, type UsageSnapshot } from "../types.ts";
+import { formatMoney, windowsOf, windowsSummary } from "../format.ts";
+import { urlOnDomain } from "../http.ts";
+import { balanceM, compact, defineAdapter, finite, fracWindow, isoDate, isRec } from "../types.ts";
+import type { UsageAccount } from "../types.ts";
 
-interface MiniMaxRemainsResponse {
-  base_resp?: { status_code?: number };
-  model_remains?: unknown[];
-}
+const DECIMAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const WINDOWS = [["interval", "Rolling", "current_interval", "end_time"],
+  ["weekly", "Weekly", "current_weekly", "weekly_end_time"]] as const;
+const BAL_FIELDS: ReadonlyArray<[string, string, string]> = [
+  ["available", "Available balance", "available_amount"], ["cash", "Cash balance", "cash_balance"],
+  ["voucher", "Voucher balance", "voucher_balance"], ["credit", "Credit balance", "credit_balance"],
+  ["owed", "Owed amount", "owed_amount"],
+];
+const intVal = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
+const pctVal = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100 ? v : undefined);
 
-interface MiniMaxBalanceResponse {
-  base_resp?: { status_code?: number };
-  available_amount?: string;
-  cash_balance?: string;
-  voucher_balance?: string;
-  credit_balance?: string;
-  owed_amount?: string;
-}
-
-type Row = Record<string, unknown>;
-
-const DECIMAL_AMOUNT = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
-
-const WINDOW_FIELDS = [
-  {
-    id: "interval",
-    label: "Rolling",
-    count: "current_interval_usage_count",
-    total: "current_interval_total_count",
-    percent: "current_interval_remaining_percent",
-    status: "current_interval_status",
-    end: "end_time",
-  },
-  {
-    id: "weekly",
-    label: "Weekly",
-    count: "current_weekly_usage_count",
-    total: "current_weekly_total_count",
-    percent: "current_weekly_remaining_percent",
-    status: "current_weekly_status",
-    end: "weekly_end_time",
-  },
-] as const;
-
-function intVal(value: unknown): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-}
-
-function percentVal(value: unknown): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? value : undefined;
-}
-
-export function resolveRemaining(reported: number, total: number, percent: number | undefined): number | undefined {
+export function resolveRemaining(reported: number, total: number, percent?: number): number | undefined {
   if (total <= 0 || reported > total) return undefined;
-  let remaining = reported;
-  if (percent !== undefined) {
-    const asRemaining = (reported / total) * 100;
-    const asUsed = ((total - reported) / total) * 100;
-    const remainingDistance = Math.abs(asRemaining - percent);
-    const usedDistance = Math.abs(asUsed - percent);
-    if (Math.min(remainingDistance, usedDistance) > 1) return undefined;
-    if (usedDistance < remainingDistance) remaining = total - reported;
-  }
-  return remaining;
+  if (percent === undefined) return reported;
+  const remD = Math.abs((reported / total) * 100 - percent);
+  const usedD = Math.abs(((total - reported) / total) * 100 - percent);
+  return Math.min(remD, usedD) > 1 ? undefined : usedD < remD ? total - reported : reported;
+}
+function windowMetric(row: Record<string, unknown>, pfx: string, endKey: string, id: string, label: string) {
+  const status = intVal(row[`${pfx}_status`]), end = intVal(row[endKey]);
+  const resetAt = end && end > 0 ? isoDate(end) : undefined;
+  if (!resetAt || (status !== undefined && ![1, 2, 3].includes(status))) return undefined;
+  if (status === 3) return fracWindow(id, label, 1, resetAt);
+  const pct = pctVal(row[`${pfx}_remaining_percent`]);
+  const total = intVal(row[`${pfx}_total_count`]) ?? 0, count = intVal(row[`${pfx}_usage_count`]);
+  if (total === 0)
+    return pct !== undefined && (!count || count === 0) ? fracWindow(id, label, pct / 100, resetAt) : undefined;
+  const rem = count !== undefined ? resolveRemaining(count, total, pct) : undefined;
+  return rem !== undefined ? fracWindow(id, label, rem / total, resetAt) : undefined;
 }
 
-function windowMetric(
-  row: Row,
-  fields: (typeof WINDOW_FIELDS)[number],
-  id: string,
-  label: string,
-): Metric | undefined {
-  const status = intVal(row[fields.status]);
-  if (status !== undefined && ![1, 2, 3].includes(status)) return undefined;
-  const end = intVal(row[fields.end]);
-  if (end === undefined || end <= 0) return undefined;
-  const resetAt = new Date(end).toISOString();
-  if (status === 3) return { kind: "quota-window", id, label, remainingFraction: 1, resetAt };
-  const percent = percentVal(row[fields.percent]);
-  const total = intVal(row[fields.total]) ?? 0;
-  const count = intVal(row[fields.count]);
-  if (total === 0) {
-    if (percent === undefined || (count !== undefined && count !== 0)) return undefined;
-    return { kind: "quota-window", id, label, remainingFraction: Math.min(1, percent / 100), resetAt };
-  }
-  if (count === undefined) return undefined;
-  const remaining = resolveRemaining(count, total, percent);
-  if (remaining === undefined) return undefined;
-  return { kind: "quota-window", id, label, remainingFraction: Math.max(0, Math.min(1, remaining / total)), resetAt };
-}
-
-function balanceMetric(id: string, label: string, value: string | undefined, currency: string): Metric | undefined {
-  if (value === undefined || !DECIMAL_AMOUNT.test(value)) return undefined;
-  return { kind: "balance", id, label, amount: Number(value), currency };
-}
-
-export const minimaxAdapter: UsageAdapter = {
-  id: "minimax",
-  label: "MiniMax",
-
-  canHandle(target) {
-    const pid = target.providerId.toLowerCase();
-    return (
-      pid === "minimax" ||
-      pid === "minimax-cn" ||
-      urlOnDomain(target.baseUrl, "minimax.io") ||
-      urlOnDomain(target.baseUrl, "minimaxi.com")
-    );
-  },
-
-  async fetch({ target, signal }): Promise<UsageSnapshot> {
-    try {
-      const apiKey = target.credentials?.apiKey;
-      if (!apiKey) return snapshot(this, target, "unauthorized", { error: "No API key" });
-
-      const cn = urlOnDomain(target.baseUrl, "minimaxi.com") || target.providerId.toLowerCase() === "minimax-cn";
-      const root = cn ? "https://api.minimaxi.com" : "https://api.minimax.io";
-      const currency = cn ? "CNY" : "USD";
-
-      if (apiKey.startsWith("eyJ")) {
-        const payload = await fetchJson<MiniMaxRemainsResponse>(
-          `${root}/v1/token_plan/remains`,
-          { headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" } },
-          signal,
-        );
-        if (payload.base_resp?.status_code !== 0) {
-          throw new Error("MiniMax usage response did not report success");
-        }
-
-        const accounts: UsageAccount[] = [];
-        for (const [index, raw] of (payload.model_remains ?? []).entries()) {
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-          const row = raw as Row;
-          const modelName =
-            typeof row.model_name === "string" && row.model_name ? row.model_name : `Quota ${index + 1}`;
-          const metrics = WINDOW_FIELDS.map((fields) =>
-            windowMetric(row, fields, `minimax-${index}-${fields.id}`, `${modelName} ${fields.label}`),
-          ).filter((metric): metric is Metric => metric !== undefined);
-          if (metrics.length) accounts.push({ id: `minimax-${index}`, label: modelName, metrics });
-        }
-        if (!accounts.length) return snapshot(this, target, "empty");
-        const windows = accounts[0].metrics.filter(
-          (metric): metric is QuotaWindowMetric => metric.kind === "quota-window",
-        );
-        return snapshot(this, target, "ok", {
-          accounts,
-          summary: windowsSummary(windows),
-        });
-      }
-
-      const payload = await fetchJson<MiniMaxBalanceResponse>(
-        `${root}/account/query_balance`,
-        { headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" } },
-        signal,
-      );
-      if (payload.base_resp?.status_code !== 0) {
-        throw new Error("MiniMax usage response did not report success");
-      }
-
-      const metrics = [
-        balanceMetric("available", "Available balance", payload.available_amount, currency),
-        balanceMetric("cash", "Cash balance", payload.cash_balance, currency),
-        balanceMetric("voucher", "Voucher balance", payload.voucher_balance, currency),
-        balanceMetric("credit", "Credit balance", payload.credit_balance, currency),
-        balanceMetric("owed", "Owed amount", payload.owed_amount, currency),
-      ].filter((metric): metric is Metric => metric !== undefined);
-      if (!metrics.length) return snapshot(this, target, "empty");
-      const primary = metrics[0];
-      return snapshot(this, target, "ok", {
-        accounts: [{ id: "minimax", label: `MiniMax (${currency})`, metrics }],
-        summary:
-          primary.kind === "balance"
-            ? `${currency === "CNY" ? "¥" : "$"}${primary.amount.toFixed(2)} · MiniMax`
-            : undefined,
-      });
-    } catch (error) {
-      if (signal.aborted) return snapshot(this, target, "unavailable", { error: "aborted" });
-      if (error instanceof HttpError && (error.status === 401 || error.status === 403)) {
-        return snapshot(this, target, "unauthorized", { error: `HTTP ${error.status}` });
-      }
-      return snapshot(this, target, "unavailable", { error: safeError(error) });
+export const minimaxAdapter = defineAdapter({
+  id: "minimax", label: "MiniMax", ids: ["minimax", "minimax-cn"], domains: ["minimax.io", "minimaxi.com"],
+  async run({ target, apiKey, get, ok, one, empty }) {
+    const cn = urlOnDomain(target.baseUrl, "minimaxi.com") || target.providerId.toLowerCase() === "minimax-cn";
+    const root = cn ? "https://api.minimaxi.com" : "https://api.minimax.io", currency = cn ? "CNY" : "USD";
+    const call = async (path: string) => {
+      const p = await get<Record<string, any>>(`${root}${path}`);
+      if (p.base_resp?.status_code !== 0) throw new Error("MiniMax usage response did not report success");
+      return p;
+    };
+    if (apiKey.startsWith("eyJ")) {
+      const p = await call("/v1/token_plan/remains");
+      const rows = Array.isArray(p.model_remains) ? p.model_remains : [];
+      const accounts: UsageAccount[] = compact(rows.map((row, i) => {
+        if (!isRec(row)) return undefined;
+        const name = typeof row.model_name === "string" && row.model_name ? row.model_name : `Quota ${i + 1}`;
+        const metrics = compact(WINDOWS.map(([wid, lbl, pfx, end]) =>
+          windowMetric(row, pfx, end, `minimax-${i}-${wid}`, `${name} ${lbl}`)));
+        return metrics.length ? { id: `minimax-${i}`, label: name, metrics } : undefined;
+      }));
+      return accounts.length ? ok(accounts, windowsSummary(windowsOf(accounts[0].metrics))) : empty();
     }
+    const p = await call("/account/query_balance");
+    const metrics = compact(BAL_FIELDS.map(([id, label, key]) => {
+      const amt = typeof p[key] === "string" && DECIMAL_RE.test(p[key] as string) ? finite(p[key]) : undefined;
+      return amt !== undefined ? balanceM(id, label, amt, currency) : undefined;
+    }));
+    const first = metrics[0];
+    return first?.kind !== "balance" ? empty()
+      : one(metrics, `${formatMoney(first.amount, currency)} · MiniMax`, `MiniMax (${currency})`, "minimax");
   },
-};
+});

@@ -1,9 +1,12 @@
 {
   "name": "pi-myusage",
-  "version": "0.1.0",
-  "description": "Provider usage, quota and balance extension for Pi: current-model-first matching, 17 providers, persistent Codex Fast routing.",
+  "version": "0.2.0",
+  "description": "Provider usage, quota, balance, live token/s and cache hit rate extension for Pi: current-model-first matching, 18 providers (including Google AI Ultra), persistent Codex Fast routing.",
   "type": "module",
   "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -25,20 +28,23 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^0.87.1",
-    "@earendil-works/pi-coding-agent": "^0.87.1",
-    "@earendil-works/pi-tui": "^0.87.1",
     "@types/node": "^24.10.0",
-    "tsx": "^4.20.6",
     "typescript": "^5.9.3"
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "tsx test/selfcheck.ts",
+    "test": "node test/selfcheck.ts",
     "verify": "npm run check && npm test"
   }
 }
